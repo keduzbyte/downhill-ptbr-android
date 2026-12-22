@@ -1,0 +1,17 @@
+name: 💡 Ideia / melhoria
+description: Sugestão de recurso, visual ou melhoria do port
+title: "[Ideia]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Qual é a ideia?
+      placeholder: Ex.: um tema de HUD alternativo, mais opções no editor de layout…
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: Por que seria bom?

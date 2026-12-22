@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 Guia de instalação
+    url: https://github.com/keduzbyte/downhill-ptbr-android/blob/main/docs/INSTALAR.md
+    about: Requisitos, como instalar e importar a ISO.
+  - name: 🧩 Downhill Revived (upstream)
+    url: https://github.com/skuza-oss/downhill-revived
+    about: Problemas do port original (PC/iOS/online) também podem ser reportados lá.

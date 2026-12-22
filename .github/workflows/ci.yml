@@ -1,0 +1,43 @@
+name: verificação
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  repo-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Conferir APK, sha256 e links do README
+        run: |
+          python3 - <<'PY'
+          import hashlib, pathlib, re, sys
+          root = pathlib.Path('.')
+          apk = next((root / 'apk').glob('*.apk'))
+          sha = hashlib.sha256(apk.read_bytes()).hexdigest()
+          line = (apk.with_suffix(apk.suffix + '.sha256')).read_text().split()
+          assert line[0] == sha, f"sha256 diverge: {line[0]} != {sha}"
+          print('APK ok:', apk.name, sha[:16], '...')
+          # nada de ISO/7z versionado (só o que está no git)
+          import subprocess
+          tracked = subprocess.check_output(['git', 'ls-files'], text=True).splitlines()
+          bad = [f for f in tracked if f.lower().endswith(('.iso', '.7z')) or '.7z.' in f]
+          assert not bad, f"arquivos de jogo no repo: {bad}"
+          # imagens citadas no README existem
+          readme = (root / 'README.md').read_text(encoding='utf-8')
+          for m in re.finditer(r'\]\(([^)#]+?\.(?:png|jpg|jpeg|gif))\)', readme):
+              p = (root / m.group(1)).resolve()
+              assert p.exists(), f"imagem ausente: {m.group(1)}"
+          print('README: imagens ok')
+          # todos os docs citados existem
+          for m in re.finditer(r'\]\(((?:docs|source|apk)/[^)#]+?)\)', readme):
+              assert (root / m.group(1)).exists(), f"link ausente: {m.group(1)}"
+          print('README: links ok')
+          PY
+      - name: Estrutura mínima
+        run: |
+          for f in README.md README-PROJETO.md CHANGELOG.md LICENSE docs/HUD-SUMMIT.md docs/PERFORMANCE.md docs/CONTROLES.md docs/INSTALAR.md docs/ARQUITETURA.md docs/banner.png docs/demo.gif source/README.md; do
+            test -f "$f" || { echo "faltando: $f"; exit 1; }
+          done
+          echo "estrutura ok"

@@ -1,0 +1,48 @@
+name: ⚡ Desempenho / FPS
+description: FPS baixo, travadas, superaquecimento ou bateria
+title: "[Perf]: "
+labels: ["performance"]
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Aparelho (modelo, chipset, GPU, Android)
+      placeholder: moto g47 5G · Dimensity 6100+ · Mali-G57 MC2 · Android 16
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scene
+    attributes:
+      label: Onde fica lento?
+      options:
+        - Menus / launcher
+        - Corrida (solo)
+        - Corrida (online)
+        - Telas de pausa / editor de layout
+    validations:
+      required: true
+
+  - type: textarea
+    id: perf
+    attributes:
+      label: Linhas `perf:` do log
+      description: Em `files/dhd.log` procure as linhas `perf: race 30 s …` / `perf: render …` e cole aqui.
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: settings
+    attributes:
+      label: Ajustes de imagem
+      description: Resolução, Performance Mode, Native VU, FPS, VSync.
+      placeholder: 2x · efeitos ligados · Native VU on · 60 fps · VSync on
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Conferido
+      options:
+        - label: Estou usando a ISO USA e o APK mais recente
+          required: true
