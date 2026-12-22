@@ -1,0 +1,1051 @@
+From 80e3085ce55a0bd416c3f1ea2749f5de4f8175c5 Mon Sep 17 00:00:00 2001
+From: Downhill Port Builder <port@localhost>
+Date: Tue, 22 Dec 2026 04:03:57 -0300
+Subject: [PATCH 1/2] touch: SUMMIT HUD (action-picture only, instrument faces,
+ motion) + Linux build fixes
+
+Touch controls: every control draws its action picture (TI_* SDF) with no pad names; new TS_GAUGE instrument face (glass, rim, spinning compass arcs, ticks) and TS_GLOW halo in the overlay shader; press/release springs, glow, ripples and the pedal drive arc. Linux host/SDL3 build patches and Android build script tweaks.
+---
+ port/android/build_apk.py        |   2 +
+ port/hle/touch.c                 | 342 ++++++++++++++++++++-----------
+ port/hle/touch.h                 |   4 +-
+ port/render/src/present/touch.rs |  54 ++++-
+ port/tools/build_host64.py       |  11 +-
+ port/tools/rustgs.py             |   8 +-
+ 6 files changed, 297 insertions(+), 124 deletions(-)
+
+diff --git a/port/android/build_apk.py b/port/android/build_apk.py
+index cb8dc52..8b2d22c 100644
+--- a/port/android/build_apk.py
++++ b/port/android/build_apk.py
+@@ -244,6 +244,8 @@ def project(libs, assets=None):
+     for rel in ('gradlew', 'gradlew.bat', 'gradle/wrapper/gradle-wrapper.jar'):
+         (PROJECT / rel).parent.mkdir(parents=True, exist_ok=True)
+         shutil.copyfile(template / rel, PROJECT / rel)
++    if os.name != 'nt':
++        os.chmod(PROJECT / 'gradlew', 0o755)
+     (PROJECT / 'gradle' / 'wrapper' / 'gradle-wrapper.properties').write_text(
+         'distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\n'
+         'distributionUrl=https\\://services.gradle.org/distributions/gradle-%s-all.zip\n'
+diff --git a/port/hle/touch.c b/port/hle/touch.c
+index b3a5973..e078f0e 100644
+--- a/port/hle/touch.c
++++ b/port/hle/touch.c
+@@ -3343,7 +3343,7 @@ static void steer_rescue(Touch *t)
+ 
+ /* ---------------------------------------------------------------- the overlay's shapes */
+ 
+-typedef struct { TouchShape *out; int n, max; float alpha; } Draw;
++typedef struct { TouchShape *out; int n, max; float alpha; double now; } Draw;
+ 
+ static uint32_t rgba(int r, int g, int b, float a)
+ {
+@@ -3365,15 +3365,90 @@ static void text(Draw *d, float x, float y, float h, int align, const char *s, u
+         if (s[i] != ' ') put(d, TS_CHAR, left + adv * (i + 0.5f), y, h, 0, (float)(unsigned char)s[i], 0, colour, 0);
+ }
+ 
+-/* A round control: the dimmed fill, the dark outer and white inner rim (readable on snow). */
+-static void button(Draw *d, const Ctl *k, int pressed, float dim, int symbol, const char *label)
++/* ---- the SUMMIT look: an alpine palette and the motion the HUD has while you play ---- */
++/* Gold for the actions, glacier ice for steering, mint for latched states, coral for the ways
++   out: every colour is opaque here and faded where it is drawn (with_a). */
++static uint32_t with_a(uint32_t c, float a)
++{
++    return (c & 0xFFFFFF00u) | (uint32_t)clampf(a * 255.0f + 0.5f, 0, 255);
++}
++static uint32_t c_gold(float a) { return rgba(242, 193, 78, a); }
++static uint32_t c_gold_hi(float a) { return rgba(255, 231, 168, a); }
++static uint32_t c_ice(float a) { return rgba(143, 227, 255, a); }
++static uint32_t c_mint(float a) { return rgba(155, 232, 168, a); }
++static uint32_t c_coral(float a) { return rgba(255, 107, 107, a); }
++static uint32_t c_ink(float a) { return rgba(8, 14, 20, a); }
++static uint32_t c_white(float a) { return rgba(255, 255, 255, a); }
++
++/* Motion: every control's face is a spring (press 0..1): it squashes a little while held and
++   springs back with a small overshoot on the release; its compass arcs turn slowly at rest and
++   faster while pressed; a ring runs out of it at the press, a fainter one at the release. The clock
++   is the frame's ms (t->now), so the motion looks the same at any frame rate. */
++#define ANIM_SLOTS 64
++#define SLOT_STICK 50
++#define SLOT_TRICK 51
++typedef struct { float press, vel; int was; double down_at, up_at, spin; } Motion;
++static Motion g_motion[ANIM_SLOTS];
++static double g_motion_now;
++
++static float ease_out(float t) { float u = 1.0f - t; return 1.0f - u * u * u; }
++
++static float motion_step(int slot, int pressed, double now)
++{
++    if (slot < 0 || slot >= ANIM_SLOTS) return pressed ? 1.0f : 0.0f;
++    Motion *m = &g_motion[slot];
++    float dt = (float)((now - g_motion_now) / 1000.0);
++    if (!(dt > 0) || dt > 0.1f) dt = 1.0f / 60.0f;
++    g_motion_now = now;
++    if (pressed && !m->was) m->down_at = now;
++    if (!pressed && m->was) m->up_at = now;
++    m->was = pressed;
++    const float k = 340.0f, c = pressed ? 26.0f : 15.0f;
++    m->vel += ((pressed ? 1.0f : 0.0f) - m->press) * k * dt - m->vel * c * dt;
++    m->press += m->vel * dt;
++    m->press = clampf(m->press, 0.0f, 1.35f);
++    m->spin += dt * (0.30f + 2.2f * clampf(m->press, 0.0f, 1.0f));
++    return clampf(m->press, 0.0f, 1.0f);
++}
++
++/* The instrument face (TS_GAUGE): dark glass with a sheen, the accent rim, three compass arcs
++   turning about it, 24 rim ticks (every sixth longer) and a blush while pressed -- one procedural
++   shape in the fragment shader. It squashes by the press spring and lets its ripple rings out. The
++   accent is opaque here; the alpha comes from the drawing's. Returns the press for the icon. */
++static float gauge(Draw *d, int slot, float x, float y, float r, int pressed, float dim, uint32_t accent)
+ {
+     float a = d->alpha * dim;
+-    uint32_t fill = pressed ? rgba(166, 227, 154, 0.55f * a) : rgba(10, 14, 18, 0.45f * a);
+-    put(d, TS_DISC, k->x, k->y, k->r, 0, 0, 0, fill, rgba(255, 255, 255, 0.88f * a));
+-    float g = k->r * (label && *label ? 0.42f : 0.55f), gy = k->y - (label && *label ? k->r * 0.18f : 0);
+-    if (symbol) put(d, symbol, k->x, gy, g, 0, 0, 0, 0, rgba(255, 255, 255, 0.95f * a));
+-    if (label && *label) text(d, k->x, k->y + k->r * (symbol ? 0.45f : 0), fminf(k->r * 0.32f, 3.2f), 0, label, rgba(255, 255, 255, 0.95f * a));
++    float p = motion_step(slot, pressed, d->now);
++    float rs = r * (1.0f - 0.065f * p);
++    float spin = slot >= 0 && slot < ANIM_SLOTS ? (float)g_motion[slot].spin : 0.0f;
++    put(d, TS_GAUGE, x, y, rs, p, spin, 0, c_ink(0.64f * a), with_a(accent, clampf(a * 1.25f, 0.0f, 1.0f)));
++    if (slot >= 0 && slot < ANIM_SLOTS) {
++        Motion *m = &g_motion[slot];
++        double el = (d->now - m->down_at) / 420.0;
++        if (m->down_at > 0 && el >= 0 && el < 1) {
++            float t = (float)el, grow = 1.0f + 0.36f * ease_out(t);
++            put(d, TS_GLOW, x, y, rs * grow * 1.05f, 0, 0, 0, with_a(accent, a * 0.26f * (1.0f - t) * (1.0f - t)), 0);
++            put(d, TS_RING, x, y, rs * grow, 0.045f + 0.06f * (1.0f - t), 0, 0, 0, with_a(accent, a * 0.60f * (1.0f - t)));
++        }
++        double eu = (d->now - m->up_at) / 260.0;
++        if (m->up_at > 0 && eu >= 0 && eu < 1) {
++            float t = (float)eu;
++            put(d, TS_RING, x, y, rs * (1.02f + 0.09f * t), 0.05f, 0, 0, 0, with_a(accent, a * 0.38f * (1.0f - t)));
++        }
++    }
++    return p;
++}
++
++/* A round control: the instrument face, its symbol or action picture, its word. */
++static void button(Draw *d, const Ctl *k, int pressed, float dim, int symbol, const char *label, int slot, uint32_t accent)
++{
++    float a = d->alpha * dim;
++    float p = gauge(d, slot, k->x, k->y, k->r, pressed, dim, accent);
++    float r = k->r * (1.0f - 0.065f * p);
++    float g = r * (label && *label ? 0.42f : 0.55f), gy = k->y - (label && *label ? r * 0.18f : 0);
++    float ia = clampf(a * 1.5f, 0.0f, 1.0f);
++    if (symbol) put(d, symbol, k->x, gy, g, 0, 0, 0, 0, c_white(ia));
++    if (label && *label) text(d, k->x, k->y + r * (symbol ? 0.45f : 0), fminf(r * 0.32f, 3.2f), 0, label, c_gold_hi(0.98f * ia));
+ }
+ 
+ /* Button Style Actions (finding 229): a control's picture (TI_*), drawn mirrored or not, and its
+@@ -3381,7 +3456,9 @@ static void button(Draw *d, const Ctl *k, int pressed, float dim, int symbol, co
+    still map onto the touch buttons. */
+ typedef struct { int icon, mirror, symbol; const char *name; } Act;
+ 
+-static int actions(const Touch *t) { return t->set.style == TOUCH_STYLE_ACTIONS; }
++/* The controls always wear the pictures of what they do (the action style): an official touch
++   HUD names no pad button, it draws the action. */
++static int actions(const Touch *t) { (void)t; return 1; }
+ 
+ /* A pad button's name on a badge (TOUCH_BADGES_*): `symbol` a face button's TS_* (0 none), else
+    `name` the PS2 name (L1 ... R3). NULL: draw the PS2 symbol. */
+@@ -3409,8 +3486,8 @@ static void icon(Draw *d, float x, float y, float half, int id, int mirror, uint
+ /* The badge: a small dark disc with the symbol or the name in white. */
+ static void badge(const Touch *t, Draw *d, float x, float y, float r, int symbol, const char *name, float a)
+ {
+-    put(d, TS_DISC, x, y, r, 0, 0, 0, rgba(10, 14, 18, 0.92f * a), rgba(255, 255, 255, 0.8f * a));
+-    uint32_t w = rgba(255, 255, 255, a);
++    put(d, TS_DISC, x, y, r, 0, 0, 0, c_ink(0.92f * a), with_a(c_gold(0), 0.85f * a));
++    uint32_t w = c_white(a);
+     name = badge_name(t, symbol, name);
+     if (name) symbol = 0;
+     if (symbol) put(d, symbol, x, y, r * 0.8f, 0, 0, 0, 0, w);
+@@ -3427,37 +3504,65 @@ static float badge_radius(float r)
+ 
+ /* A round control in Button Style Actions: the same disc, its picture (above its word, if any) and
+    the badge. */
+-static void action_button(const Touch *t, Draw *d, const Ctl *k, int pressed, float dim, Act act, const char *label)
++static void action_button(const Touch *t, Draw *d, const Ctl *k, int pressed, float dim, Act act, const char *label, int slot)
+ {
+-    float a = d->alpha * dim, r = k->r;
+-    uint32_t fill = pressed ? rgba(166, 227, 154, 0.55f * a) : rgba(10, 14, 18, 0.45f * a);
+-    put(d, TS_DISC, k->x, k->y, r, 0, 0, 0, fill, rgba(255, 255, 255, 0.88f * a));
+-    int word = label && *label;
+-    float g = r * (word ? 0.40f : 0.58f);
+-    icon(d, k->x - r * (word ? 0.1f : 0.05f), word ? k->y - r * 0.18f : k->y + r * 0.05f, g, act.icon, act.mirror,
+-         rgba(255, 255, 255, 0.95f * a));
+-    if (word) text(d, k->x, k->y + r * 0.45f, fminf(r * 0.32f, 3.2f), 0, label, rgba(255, 255, 255, 0.95f * a));
+-    float br = badge_radius(r), off = (r - br * 1.02f) * 0.7071f;
+-    badge(t, d, k->x + off, k->y - off, br, act.symbol, act.name, a);
++    (void)t; (void)label;
++    float a = d->alpha * dim;
++    float p = gauge(d, slot, k->x, k->y, k->r, pressed, dim, c_gold(0));
++    float r = k->r * (1.0f - 0.065f * p);
++    icon(d, k->x, k->y, r * 0.60f, act.icon, act.mirror, c_white(clampf(a * 1.5f, 0.0f, 1.0f)));
+ }
+ 
+ /* A round control in the style chosen: Symbols draws the pad's symbol (and the word), Actions the
+    picture and the badge (a control too small for its picture: its symbol or name). */
+-static void styled_button(const Touch *t, Draw *d, const Ctl *k, int pressed, float dim, int symbol, const char *label, Act act)
+-{
+-    int word = label && *label;
+-    if (actions(t) && k->pic) action_button(t, d, k, pressed, dim, act, label);
+-    else if (actions(t) && !symbol && !word && act.name) button(d, k, pressed, dim, 0, badge_name(t, 0, act.name));
+-    else button(d, k, pressed, dim, symbol, label);
++static void styled_button(const Touch *t, Draw *d, int c, const Ctl *k, int pressed, float dim, int symbol, const char *label,
++                          Act act)
++{
++    (void)label; (void)symbol;
++    uint32_t accent = c_gold(0);
++    action_button(t, d, k, pressed, dim, act, "", c);   /* every control wears its action picture */
++    /* the pedal's drive: while held, a bright arc runs round the rim (about 0.9 s to full), then
++       breathes in and out; a held pedal is a held drive */
++    if (pressed && (c == TC_PEDAL || c == TC_CROSS) && c < ANIM_SLOTS) {
++        float a = d->alpha * dim;
++        const Motion *m = &g_motion[c];
++        float pr = clampf((float)((d->now - m->down_at) / 900.0), 0.0f, 1.0f);
++        float p = clampf(m->press, 0.0f, 1.0f);
++        float r = k->r * (1.0f - 0.065f * p);
++        if (pr > 0.0f) {
++            float head = PI_F / 2 - pr * 2.0f * PI_F;
++            put(d, TS_SECTOR, k->x, k->y, r * 1.05f, r * 1.15f, head, PI_F / 2, with_a(c_gold_hi(0), clampf(a * 1.5f, 0.0f, 1.0f)), 0);
++            float hx = k->x + cosf(head) * r * 1.10f, hy = k->y - sinf(head) * r * 1.10f;
++            put(d, TS_GLOW, hx, hy, r * 0.42f, 0, 0, 0, with_a(c_gold_hi(0), a * 0.85f), 0);
++        }
++        if (pr >= 1.0f) {
++            float pulse = 0.5f + 0.5f * sinf((float)d->now * 0.014f);
++            put(d, TS_RING, k->x, k->y, r * (1.22f + 0.08f * pulse), 0.05f, 0, 0, 0, with_a(c_gold_hi(0), a * (0.35f + 0.45f * pulse)));
++        }
++    }
+ }
+ 
+-static void box_button(Draw *d, float x, float y, float hw, float hh, int pressed, float alpha, const char *label, float th)
++/* A capsule (shoulders, the small panel buttons): glass, an accent hairline, squashing by the
++   same spring, its ring running out at the press. */
++static void box_button(Draw *d, float x, float y, float hw, float hh, int pressed, float alpha, const char *label, float th,
++                       int slot, uint32_t accent)
+ {
+-    uint32_t fill = pressed ? rgba(166, 227, 154, 0.55f * alpha) : rgba(10, 14, 18, 0.7f * alpha);
+-    put(d, TS_RECT, x, y, hw, hh, fminf(hw, hh) * 0.44f, 0, fill, rgba(255, 255, 255, 0.85f * alpha));
++    float p = motion_step(slot, pressed, d->now);
++    float k = 1.0f - 0.05f * p;
++    if (slot >= 0 && slot < ANIM_SLOTS) {
++        Motion *m = &g_motion[slot];
++        double el = (d->now - m->down_at) / 380.0;
++        if (m->down_at > 0 && el >= 0 && el < 1) {
++            float t = (float)el, grow = 1.0f + 0.22f * ease_out(t);
++            put(d, TS_RECT, x, y, hw * grow + 0.4f, hh * grow + 0.4f, fminf(hw, hh) * 0.5f, 0, 0,
++                with_a(accent, alpha * 0.50f * (1.0f - t)));
++        }
++    }
++    uint32_t fill = pressed ? with_a(accent, 0.30f * alpha) : c_ink(0.72f * alpha);
++    put(d, TS_RECT, x, y, hw * k, hh * k, fminf(hw, hh) * 0.44f * k, 0, fill, with_a(accent, alpha * (0.55f + 0.40f * p)));
+     if (label && *label) {
+-        float fit = (2 * hw - 1.6f) / (0.9f * (float)strlen(label));   /* inside the rim, with a margin */
+-        text(d, x, y, fminf(th, fit), 0, label, rgba(255, 255, 255, alpha));
++        float fit = (2 * hw * k - 1.6f) / (0.9f * (float)strlen(label));   /* inside the rim, with a margin */
++        text(d, x, y, fminf(th, fit), 0, label, pressed ? c_white(fminf(1.0f, alpha * 1.45f)) : c_gold_hi(0.98f * fminf(1.0f, alpha * 1.45f)));
+     }
+ }
+ 
+@@ -3482,7 +3587,7 @@ static float vis(const Touch *t, int c)
+ static void draw_round(const Touch *t, Draw *d, int c, float dim, int symbol, const char *label, Act act)
+ {
+     float v = vis(t, c);
+-    if (v > 0) styled_button(t, d, &t->ctl[c], pressed_control(t, c), dim * v, symbol, label, act);
++    if (v > 0) styled_button(t, d, c, &t->ctl[c], pressed_control(t, c), dim * v, symbol, label, act);
+ }
+ 
+ static void draw_top_buttons(const Touch *t, Draw *d0, int classic)
+@@ -3493,23 +3598,9 @@ static void draw_top_buttons(const Touch *t, Draw *d0, int classic)
+         if (v <= 0) continue;
+         Draw one = *d0, *d = &one;
+         one.alpha *= v;
+-        uint32_t w = rgba(255, 255, 255, 0.95f * d->alpha);
+-        if (classic && actions(t)) {   /* the picture (the camera, Pause), its pad name under it */
+-            box_button(d, k->x, k->y, k->hw, k->hh, pressed_control(t, c), d->alpha, "", 0);
+-            icon(d, k->x, k->y - k->hh * 0.2f, k->hh * 0.5f, c == TC_CAMERA ? TI_CAMERA : TI_PAUSE, 0, w);
+-            const char *name = c == TC_CAMERA ? "SELECT" : "START";
+-            text(d, k->x, k->y + k->hh * 0.56f, fminf(k->hh * 0.32f, (2 * k->hw - 1.6f) / (0.9f * (float)strlen(name))), 0, name, w);
+-        } else {
+-            box_button(d, k->x, k->y, k->hw, k->hh, pressed_control(t, c), d->alpha, classic ? (c == TC_CAMERA ? "SELECT" : "START") : "",
+-                       fminf(k->hh * 0.5f, 2.2f));
+-            if (!classic && c == TC_PAUSE) {
+-                put(d, TS_RECT, k->x - k->hw * 0.25f, k->y, k->hw * 0.12f, k->hh * 0.42f, 0.2f, 0, w, 0);
+-                put(d, TS_RECT, k->x + k->hw * 0.25f, k->y, k->hw * 0.12f, k->hh * 0.42f, 0.2f, 0, w, 0);
+-            } else if (!classic) {   /* a camera: body and lens */
+-                put(d, TS_RECT, k->x, k->y + k->hh * 0.05f, k->hw * 0.55f, k->hh * 0.36f, 0.5f, 0, 0, w);
+-                put(d, TS_RING, k->x, k->y + k->hh * 0.05f, k->hh * 0.2f, 0.35f, 0, 0, 0, w);
+-            }
+-        }
++        uint32_t w = c_white(clampf(d->alpha * 1.45f, 0.0f, 1.0f));
++        box_button(d, k->x, k->y, k->hw, k->hh, pressed_control(t, c), d->alpha, "", 0, c, c_ice(0));
++        icon(d, k->x, k->y, fminf(k->hw, k->hh) * 0.62f, c == TC_CAMERA ? TI_CAMERA : TI_PAUSE, 0, w);
+         d0->n = one.n;
+     }
+ }
+@@ -3524,32 +3615,48 @@ static void draw_dpad(const Touch *t, Draw *d)
+     const Ctl *k = &t->ctl[dpad_control(t)];
+     const TouchEdit *e = &t->set.edit[t->set.preset == TOUCH_CLASSIC][dpad_control(t)];
+     float half = dpad_half(t, e), off = dpad_off(t, e), len = half * 0.95f;
+-    put(d, TS_RING, k->x, k->y, DPAD_DEAD * (off - half), 0.3f, 0, 0, 0, rgba(255, 255, 255, 0.35f * d->alpha));
++    put(d, TS_RING, k->x, k->y, DPAD_DEAD * (off - half), 0.3f, 0, 0, 0, c_ice(0.35f * d->alpha));
+     for (int a = 0; a < DPAD_ARMS; a++) {
+         float x = k->x + toward_x[a] * off, y = k->y + toward_y[a] * off;
+         int pressed = t->dpad_finger >= 0 && (t->dpad_buttons & DPAD_PAD[a]);
+-        box_button(d, x, y, half, half, pressed, d->alpha, "", 0);
++        box_button(d, x, y, half, half, pressed, d->alpha, "", 0, 44 + a, c_ice(0));
+         put(d, TS_SECTOR, x + toward_x[a] * len * 0.5f, y + toward_y[a] * len * 0.5f, 0, len,
+-            wedge_mid[a] - 0.7f, wedge_mid[a] + 0.7f, rgba(255, 255, 255, 0.95f * d->alpha), 0);
++            wedge_mid[a] - 0.7f, wedge_mid[a] + 0.7f, pressed ? c_gold_hi(0.98f * d->alpha) : c_ice(0.95f * d->alpha), 0);
+     }
+ }
+ 
++/* The steering stick: an instrument face in glacier ice with the glass knob riding on it; held,
++   a beam in the push's direction and a gold tilt arc show where and how far the thumb is. */
+ static void draw_stick(const Touch *t, Draw *d)
+ {
+     if (t->set.dpad) draw_dpad(t, d);
+     if (t->set.dpad == TOUCH_DPAD_ONLY) return;
+     float range = (float)(t->set.stick_range > 0 ? t->set.stick_range : 12);
+     float ring = fmaxf(range, t->ctl[TC_STICK].r * 0.8f);
+-    uint32_t line = rgba(255, 255, 255, 0.5f * d->alpha), knob = rgba(255, 255, 255, 0.3f * d->alpha);
++    float a = d->alpha;
+     float cx = t->ctl[TC_STICK].x, cy = t->ctl[TC_STICK].y, kx = cx, ky = cy;
+-    if (t->stick_finger >= 0) {
++    int held = t->stick_finger >= 0;
++    if (held) {
+         cx = t->stick_cx, cy = t->stick_cy;
+         kx = cx + t->stick_dx * range, ky = cy + t->stick_dy * range;
+-        line = rgba(255, 255, 255, 0.8f * d->alpha);
+     }
+-    put(d, TS_DISC, cx, cy, ring, 0, 0, 0, rgba(10, 14, 18, 0.16f * d->alpha), line);
+-    put(d, TS_DISC, kx, ky, ring * 0.44f, 0, 0, 0, knob, rgba(255, 255, 255, 0.85f * d->alpha));
+-    if (actions(t)) icon(d, kx, ky, ring * 0.44f * 0.72f, TI_BAR, 0, rgba(255, 255, 255, 0.85f * d->alpha));
++    float mag = held ? clampf(sqrtf(t->stick_dx * t->stick_dx + t->stick_dy * t->stick_dy), 0.0f, 1.0f) : 0.0f;
++    gauge(d, SLOT_STICK, cx, cy, ring, held, 1.0f, c_ice(0));
++    put(d, TS_RING, cx, cy, ring * 0.56f, 0.22f, 0, 0, 0, c_ice(0.16f * a));
++    float kr = ring * 0.42f;
++    if (held) put(d, TS_GLOW, kx, ky, kr * 2.1f, 0, 0, 0, with_a(c_ice(0), 0.20f * a * (0.35f + 0.65f * mag)), 0);
++    put(d, TS_DISC, kx, ky, kr, 0, 0, 0, held ? rgba(28, 80, 100, 0.72f * a) : c_ink(0.62f * a),
++        with_a(c_ice(0), (held ? 0.95f : 0.62f) * clampf(a * 1.25f, 0.0f, 1.0f)));
++    put(d, TS_DISC, kx - kr * 0.16f, ky - kr * 0.20f, kr * 0.40f, 0, 0, 0, c_white(0.12f * a), 0);
++    if (held) {
++        float ang = atan2f(-t->stick_dy, t->stick_dx);
++        float span = 0.10f + 0.15f * mag;
++        put(d, TS_SECTOR, cx, cy, kr * 1.06f, ring * (0.84f + 0.07f * mag), ang - span, ang + span,
++            with_a(c_ice(0), 0.30f * a), 0);
++        put(d, TS_SECTOR, cx, cy, ring * 0.72f, ring * 0.755f, ang - 0.5f * mag, ang + 0.5f * mag,
++            with_a(c_gold(0), 0.85f * a), 0);
++    }
++    if (actions(t)) icon(d, kx, ky, kr * 0.56f, TI_BAR, 0, c_white(clampf(a * 1.45f, 0.0f, 1.0f)));
+ }
+ 
+ static void draw_trick(const Touch *t, Draw *d)
+@@ -3562,31 +3669,31 @@ static void draw_trick(const Touch *t, Draw *d)
+         cx = t->ctl[TC_TRICK].x, cy = t->ctl[TC_TRICK].y;
+         a *= 0.3f;   /* the faint ring: where it opens by default */
+     }
+-    put(d, TS_DISC, cx, cy, r_ring, 0, 0, 0, rgba(10, 14, 18, 0.25f * a), rgba(255, 255, 255, 0.8f * a));
+-    put(d, TS_RING, cx, cy, r_in, 0.25f, 0, 0, 0, rgba(255, 255, 255, 0.45f * a));
+-    put(d, TS_RING, cx, cy, r_out, 0.25f, 0, 0, 0, rgba(255, 255, 255, 0.45f * a));
++    Draw one = *d;
++    one.alpha = a;
++    gauge(&one, SLOT_TRICK, cx, cy, r_ring, k->on ? 1 : 0, 1.0f, c_gold(0));
++    put(&one, TS_RING, cx, cy, r_in, 0.25f, 0, 0, 0, c_gold(0.40f * a));
++    put(&one, TS_RING, cx, cy, r_out, 0.25f, 0, 0, 0, c_gold(0.40f * a));
+     for (int s = 0; s < 8; s++) {
+         float start = s * PI_F / 4 - PI_F / 8, end = start + PI_F / 4;
+         int latched = k->on && (k->sectors & (1u << s));
+         int lit = k->on && k->preview == s;
+-        if (latched) put(d, TS_SECTOR, cx, cy, r_in, r_out, start, end, rgba(150, 220, 140, 0.62f * a), 0);
+-        else if (lit) put(d, TS_SECTOR, cx, cy, r_in, r_out, start, end, rgba(150, 220, 140, 0.28f * a), 0);
+-        if (k->on && k->triangle && latched) put(d, TS_SECTOR, cx, cy, r_out, r_ring, start, end, rgba(255, 209, 102, 0.7f * a), 0);
++        if (latched) put(&one, TS_SECTOR, cx, cy, r_in, r_out, start, end, c_gold_hi(0.80f * a), 0);
++        else if (lit) put(&one, TS_SECTOR, cx, cy, r_in, r_out, start, end, c_mint(0.36f * a), 0);
++        if (k->on && k->triangle && latched) put(&one, TS_SECTOR, cx, cy, r_out, r_ring, start, end, c_mint(0.72f * a), 0);
+         /* the seams */
+-        put(d, TS_SECTOR, cx, cy, r_in, r_ring, start - 0.01f, start + 0.01f, rgba(255, 255, 255, 0.35f * a), 0);
++        put(&one, TS_SECTOR, cx, cy, r_in, r_ring, start - 0.01f, start + 0.01f, c_gold(0.34f * a), 0);
+     }
+     /* the shoulders at the diagonals; Minimal after 20 tricks unless labels are Always */
+     int minimal = t->tricks_sent >= 20 && t->set.labels != TOUCH_LABELS_ALWAYS;
+     if (!minimal) {
+-        static const char *const names[4] = {"R1", "L1", "L2", "R2"};
+-        /* the names only, in both styles: a picture in the ring's band would be too small to read
+-           (finding 229); the shoulders' names follow Button Icons as the badges do */
++        static const int pics[4] = {TI_BOOT, TI_HAND, TI_WRAP, TI_LINK};   /* R1, L1, L2, R2 in the air */
+         for (int i = 0; i < 4; i++) {
+             float ang = PI_F / 4 + i * PI_F / 2, r = (r_in + r_out) / 2;
+-            text(d, cx + cosf(ang) * r, cy - sinf(ang) * r, 2.2f * sc, 0, actions(t) ? badge_name(t, 0, names[i]) : names[i],
+-                 rgba(255, 255, 255, 0.85f * a));
++            icon(&one, cx + cosf(ang) * r, cy - sinf(ang) * r, 2.3f * sc, pics[i], 0, c_white(clampf(a * 1.45f, 0.0f, 1.0f)));
+         }
+     }
++    d->n = one.n;
+ }
+ 
+ static void draw_thumb(const Touch *t, Draw *d)
+@@ -3631,28 +3738,26 @@ static void draw_shoulder(const Touch *t, Draw *d, int c)
+     if (v <= 0) return;
+     const Ctl *k = &t->ctl[c];
+     float a = d->alpha * v;
+-    uint32_t line = rgba(255, 255, 255, 0.85f * a);
+     int pressed = pressed_control(t, c);
+-    put(d, TS_RECT, k->x, k->y, k->hw, k->hh, fminf(k->hw, k->hh) * 0.44f, 0,
+-        pressed ? rgba(166, 227, 154, 0.5f * a) : rgba(10, 14, 18, 0.6f * a), line);
+-    static const char *const ps2[6][2] = {{"L1", NULL}, {"L2", NULL}, {"L1", "L2"}, {"R1", NULL}, {"R2", NULL}, {"R1", "R2"}};
+-    const char *const *n = ps2[c - TC_L1];
+-    char name[16];
+-    if (n[1]) snprintf(name, sizeof name, "%s+%s", actions(t) ? badge_name(t, 0, n[0]) : n[0], actions(t) ? badge_name(t, 0, n[1]) : n[1]);
+-    else snprintf(name, sizeof name, "%s", actions(t) ? badge_name(t, 0, n[0]) : n[0]);
+-    float fit = (2 * k->hw - 1.6f) / (0.9f * (float)strlen(name));   /* inside the rim, with a margin */
+-    float th = fminf(fminf(k->hh * 0.7f, 3.0f), fit);
+-    if (actions(t) && k->pic && !n[1]) {   /* the picture, then its pad name (too small for it: the name alone) */
+-        static const int pics[6] = {TI_HAND, TI_WRAP, 0, TI_BOOT, TI_HOP, 0};
+-        int id = c == TC_R2 && touch_air_picture(t, c) ? TI_LINK : pics[c - TC_L1];
+-        float g = picture_half(t, c), gap = g * 0.5f;
+-        float nh = fminf(th * 0.8f, 2.4f), nw = 0.9f * nh * (float)strlen(name);
+-        float left = k->x - (2 * g + gap + nw) / 2;
+-        icon(d, left + g, k->y, g, id, 0, rgba(255, 255, 255, 0.95f * a));
+-        text(d, left + 2 * g + gap + nw / 2, k->y, nh, 0, name, line);
+-        return;
++    float pr = motion_step(c, pressed, d->now);
++    float kk = 1.0f - 0.05f * pr;
++    uint32_t line = c_gold_hi(0.92f * a);
++    if (pressed) put(d, TS_GLOW, k->x, k->y, fmaxf(k->hw, k->hh) * 1.6f, 0, 0, 0, with_a(c_gold(0), 0.24f * a), 0);
++    put(d, TS_RECT, k->x, k->y, k->hw * kk, k->hh * kk, fminf(k->hw, k->hh) * 0.44f * kk, 0,
++        pressed ? with_a(c_gold(0), 0.30f * a) : c_ink(0.72f * a), with_a(c_gold(0), a * (0.52f + 0.42f * pr)));
++    /* the pictures of what each shoulder does; a combined button (L1+L2, R1+R2) carries both */
++    static const int pair[6][2] = {{TI_HAND, 0}, {TI_WRAP, 0}, {TI_HAND, TI_WRAP}, {TI_BOOT, 0}, {TI_HOP, 0}, {TI_BOOT, TI_HOP}};
++    int i = c - TC_L1, i0 = pair[i][0], i1 = pair[i][1];
++    if (c == TC_R2 && touch_air_picture(t, c)) i0 = TI_LINK;
++    if (c == TC_R1R2 && touch_air_picture(t, c)) i1 = TI_LINK;
++    uint32_t ink = c_white(clampf(a * 1.5f, 0.0f, 1.0f));
++    if (i1) {
++        float g = fminf(k->hh * 0.46f, k->hw * 0.40f);
++        icon(d, k->x - g * 1.08f, k->y, g, i0, 0, ink);
++        icon(d, k->x + g * 1.08f, k->y, g, i1, 0, ink);
++    } else {
++        icon(d, k->x, k->y, fminf(k->hh, k->hw) * 0.62f, i0, 0, ink);
+     }
+-    text(d, k->x, k->y, th, 0, name, line);
+ }
+ 
+ static void draw_classic(const Touch *t, Draw *d)
+@@ -3670,8 +3775,8 @@ static void draw_classic(const Touch *t, Draw *d)
+         const Ctl *k = &t->ctl[c];
+         float a = d->alpha * vis(t, c);
+         if (a <= 0) continue;
+-        put(d, TS_DISC, k->x, k->y, k->r, 0, 0, 0, rgba(10, 14, 18, 0.65f * a), rgba(255, 255, 255, 0.8f * a));
+-        text(d, k->x, k->y, k->r * 1.1f, 0, "+", rgba(255, 255, 255, a));
++        put(d, TS_DISC, k->x, k->y, k->r, 0, 0, 0, c_ink(0.62f * a), with_a(c_gold(0), 0.80f * a));
++        text(d, k->x, k->y, k->r * 1.1f, 0, "+", c_gold_hi(a));
+     }
+     draw_top_buttons(t, d, 1);
+ }
+@@ -3680,8 +3785,8 @@ static void draw_panel_rows(const Touch *t, Draw *d)
+ {
+     float W = t->screen.width, H = t->screen.height;
+     put(d, TS_RECT, W / 2, H / 2, W, H, 0, 0, rgba(6, 8, 12, 0.58f), 0);
+-    put(d, TS_RECT, W / 2, H / 2, W * 0.33f, H * 0.45f, 2.0f, 0, rgba(14, 22, 29, 0.95f), rgba(166, 227, 154, 0.55f));
+-    uint32_t green = rgba(166, 227, 154, 1), white = rgba(255, 255, 255, 1), off = rgba(255, 255, 255, 0.35f);
++    put(d, TS_RECT, W / 2, H / 2, W * 0.33f, H * 0.45f, 2.0f, 0, c_ink(0.92f), with_a(c_gold(0), 0.55f));
++    uint32_t green = c_gold_hi(1), white = c_white(1), off = c_white(0.35f);
+     if (t->pause == PAUSE_CONTROLS) {
+         static const char *const lines[] = {
+             "CONTROLS", "",
+@@ -3721,7 +3826,8 @@ static void draw_panel_rows(const Touch *t, Draw *d)
+             for (int i = 0; i < TOUCH_FINGERS; i++)
+                 if (t->f[i].used && t->f[i].job == JOB_PANEL && t->f[i].target == b && pause_row_at(t, t->f[i].x, t->f[i].y) == b) pressed = 1;
+             int dim = b == CODE_ENTER && !t->code_len;
+-            box_button(d, x.x, x.y, x.hw, x.hh, pressed, dim ? 0.4f : 1.0f, b >= CODE_CLEAR ? words[b - CODE_CLEAR] : "", 2.4f);
++            box_button(d, x.x, x.y, x.hw, x.hh, pressed, dim ? 0.4f : 1.0f, b >= CODE_CLEAR ? words[b - CODE_CLEAR] : "", 2.4f, -1,
++                       c_gold(0));
+             if (b < 4) {
+                 char c[2] = {arrows[b], 0};
+                 text(d, x.x, x.y, 3.4f, 0, c, white);
+@@ -3747,10 +3853,10 @@ static void draw_panel_rows(const Touch *t, Draw *d)
+         int pressed = 0;
+         for (int i = 0; i < TOUCH_FINGERS; i++)
+             if (t->f[i].used && t->f[i].job == JOB_PANEL && t->f[i].target == r && pause_row_at(t, t->f[i].x, t->f[i].y) == r) pressed = 1;
+-        if (pressed) put(d, TS_RECT, b.x, b.y, b.hw, b.hh, 1.0f, 0, rgba(166, 227, 154, 0.17f), 0);
+-        if (r == ROW_CONTROLS) put(d, TS_RECT, W / 2, b.y - b.hh - 1.0f, W * 0.30f, 0.15f, 0, 0, rgba(166, 227, 154, 0.45f), 0);
++        if (pressed) put(d, TS_RECT, b.x, b.y, b.hw, b.hh, 1.0f, 0, with_a(c_gold(0), 0.20f), 0);
++        if (r == ROW_CONTROLS) put(d, TS_RECT, W / 2, b.y - b.hh - 1.0f, W * 0.30f, 0.15f, 0, 0, with_a(c_gold(0), 0.45f), 0);
+         if (r == ROW_CODES || r == ROW_MORE)   /* the line between the halves */
+-            put(d, TS_RECT, W / 2, b.y, 0.15f, b.hh * 0.6f, 0, 0, rgba(166, 227, 154, 0.45f), 0);
++            put(d, TS_RECT, W / 2, b.y, 0.15f, b.hh * 0.6f, 0, 0, with_a(c_gold(0), 0.45f), 0);
+         text(d, b.x, b.y, 3.0f, 0, rows[r], enabled ? white : off);
+     }
+ }
+@@ -3761,7 +3867,7 @@ static void draw_online_panel(const Touch *t, Draw *d)
+     for (int b = 0; b < PANEL_BUTTONS; b++) {
+         Box x = panel_box(t, b);
+         const char *label = names[b];
+-        uint32_t fill = rgba(10, 14, 18, 0.9f), line = b == PANEL_LEAVE ? rgba(255, 122, 122, 1) : rgba(255, 255, 255, 0.4f);
++        uint32_t fill = c_ink(0.90f), line = b == PANEL_LEAVE ? c_coral(1) : c_gold(0.45f);
+         put(d, TS_RECT, x.x, x.y, x.hw, x.hh, 1.4f, 0, fill, line);
+         text(d, x.x, x.y, 2.2f, 0, label, b == PANEL_LEAVE ? rgba(255, 179, 179, 1) : rgba(255, 255, 255, 1));
+     }
+@@ -3779,7 +3885,7 @@ static void editor_readout(const Touch *t, Draw *d, const char *line)
+     float size = 2.2f;
+     if (a.hh > 2) a = editor_box(t, EDIT_AIR), a.x += a.hw + 15;   /* one row: beside AIR */
+     else size = fminf(size, 2 * a.hw / (0.9f * (float)strlen(line)));
+-    text(d, a.x, a.y, size, 0, line, rgba(255, 209, 102, 1));
++    text(d, a.x, a.y, size, 0, line, c_gold_hi(1));
+ }
+ 
+ static void draw_editor(const Touch *t, Draw *d)
+@@ -3813,7 +3919,7 @@ static void draw_editor(const Touch *t, Draw *d)
+     if (t->edit_selected >= 0 && t->ctl[t->edit_selected].on && !t->ctl[t->edit_selected].hidden && !t->edit_hiding) {
+         const Ctl *k = &t->ctl[t->edit_selected];
+         float r = k->box ? fmaxf(k->hw, k->hh) : k->r;
+-        put(d, TS_RING, k->x, k->y, r + 1.2f, 0.5f, 0, 0, 0, rgba(255, 209, 102, 1));
++        put(d, TS_RING, k->x, k->y, r + 1.2f, 0.5f, 0, 0, 0, c_gold_hi(1));
+     }
+     static const char *const names[EDIT_BUTTONS] = {"GROUND", "AIR", "-", "+", "UNDO", "REDO", "HIDE", "RESET", "DONE"};
+     for (int b = 0; b < EDIT_BUTTONS; b++) {
+@@ -3822,8 +3928,8 @@ static void draw_editor(const Touch *t, Draw *d)
+         int dim = (b == EDIT_UNDO && !can_undo(t)) || (b == EDIT_REDO && !can_redo(t)) ||
+                   (b == EDIT_AIR && t->set.preset != TOUCH_THUMB_ZONES) || (b == EDIT_HIDE && t->editor_tab != EDIT_GROUND) ||
+                   (t->edit_hiding && (b == EDIT_MINUS || b == EDIT_PLUS));
+-        uint32_t fill = b == EDIT_DONE ? rgba(166, 227, 154, 1) : b == EDIT_HIDE && t->edit_hiding ? rgba(255, 209, 102, 1)
+-                      : on ? rgba(255, 255, 255, 0.18f) : rgba(10, 14, 18, 0.9f);
++        uint32_t fill = b == EDIT_DONE ? c_gold(1) : b == EDIT_HIDE && t->edit_hiding ? c_gold_hi(1)
++                      : on ? rgba(255, 255, 255, 0.18f) : c_ink(0.90f);
+         put(d, TS_RECT, x.x, x.y, x.hw, x.hh, 1.4f, 0, fill, rgba(255, 255, 255, 0.28f));
+         text(d, x.x, x.y, b == EDIT_MINUS || b == EDIT_PLUS ? 3.0f : fminf(2.2f, (2 * x.hw - 1.2f) / (0.9f * (float)strlen(names[b]))), 0, names[b],
+              b == EDIT_DONE ? rgba(16, 32, 16, 1) : b == EDIT_HIDE && t->edit_hiding ? rgba(40, 30, 6, 1) : rgba(255, 255, 255, dim ? 0.3f : 1));
+@@ -3837,8 +3943,8 @@ static void draw_editor(const Touch *t, Draw *d)
+         char info[64];
+         float size = (k->box ? fmaxf(k->hw, k->hh) : k->r) * 2;
+         const char *name = t->set.dpad == TOUCH_DPAD_ONLY && t->edit_selected == TC_STICK ? "D-PAD" : readout[t->edit_selected];
+-        if (t->set.preset == TOUCH_CLASSIC && t->edit_selected == TC_CAMERA) name = "SELECT";
+-        if (t->set.preset == TOUCH_CLASSIC && t->edit_selected == TC_PAUSE) name = "START";
++        if (t->set.preset == TOUCH_CLASSIC && t->edit_selected == TC_CAMERA) name = "CAMERA";
++        if (t->set.preset == TOUCH_CLASSIC && t->edit_selected == TC_PAUSE) name = "PAUSE";
+         if (t->edit_selected == TC_STICK && t->set.dpad != TOUCH_DPAD_ONLY)   /* the stick's home: a place, no size */
+             snprintf(info, sizeof info, "%s", name);
+         else
+@@ -3854,7 +3960,7 @@ static void draw_hint(const Touch *t, Draw *d)
+     switch (t->hint) {
+     case TOUCH_HINT_PEDAL: line1 = "HOLD PEDAL TO PEDAL"; line2 = "THE LEFT THUMB STEERS"; ring = TC_PEDAL; break;
+     case TOUCH_HINT_ATTACK:
+-        line1 = t->set.attacks == TOUCH_ATTACK_FLICK ? "FLICK PEDAL SIDEWAYS TO ATTACK" : "TAP SQUARE OR CIRCLE TO ATTACK";
++        line1 = t->set.attacks == TOUCH_ATTACK_FLICK ? "FLICK PEDAL SIDEWAYS TO ATTACK" : "TAP A FIST BUTTON TO ATTACK";
+         line2 = t->set.attacks == TOUCH_ATTACK_FLICK ? "YOU KEEP PEDALLING" : "LEFT OR RIGHT RIDER";
+         ring = t->set.attacks == TOUCH_ATTACK_FLICK ? TC_PEDAL : TC_SQUARE;
+         break;
+@@ -3884,17 +3990,23 @@ static void draw_hint(const Touch *t, Draw *d)
+             x = rx > W / 2 ? rx - rr - 2 - w : rx + rr + 2 + w;
+         }
+     }
+-    put(d, TS_RECT, x, y, w, 6.5f, 2.0f, 0, rgba(10, 14, 18, 0.94f), rgba(255, 255, 255, 0.35f));
+-    text(d, x, y - 2.2f, h1, 0, line1, rgba(255, 255, 255, 1));
+-    text(d, x, y + 2.6f, h2, 0, line2, rgba(255, 255, 255, 0.7f));
++    put(d, TS_RECT, x, y, w, 6.5f, 2.0f, 0, c_ink(0.90f), with_a(c_gold(0), 0.55f));
++    put(d, TS_RECT, x - w + 1.0f, y, 0.38f, 5.3f, 0.3f, 0, c_gold(0.95f), 0);
++    text(d, x, y - 2.2f, h1, 0, line1, c_white(1));
++    text(d, x, y + 2.6f, h2, 0, line2, c_gold_hi(0.80f));
+     /* under the box: the top's camera and Pause buttons stay clear */
+-    if (t->freeze || t->freeze_at) text(d, x, y + 6.5f + 2.8f, 2.2f, 0, "PAUSED FOR THE HINT", rgba(255, 255, 255, 0.8f));
+-    if (ringed) put(d, TS_RING, rx, ry, rr, 0.9f, 0, 0, 0, rgba(166, 227, 154, 0.9f));
++    if (t->freeze || t->freeze_at) text(d, x, y + 6.5f + 2.8f, 2.2f, 0, "PAUSED FOR THE HINT", c_white(0.8f));
++    if (ringed) {
++        float pulse = 0.5f + 0.5f * sinf((float)t->now * 0.006f);
++        put(d, TS_GLOW, rx, ry, rr * 1.9f, 0, 0, 0, with_a(c_gold(0), 0.10f + 0.08f * pulse), 0);
++        put(d, TS_RING, rx, ry, rr + 0.5f * pulse, 0.9f, 0, 0, 0, c_gold_hi(0.92f));
++        put(d, TS_RING, rx, ry, rr + 1.4f + 1.0f * pulse, 0.35f, 0, 0, 0, c_gold(0.5f * (1.0f - pulse)));
++    }
+ }
+ 
+ int touch_shapes(const Touch *t, TouchShape *out, int max)
+ {
+-    Draw d = {out, 0, max, clampf(t->set.opacity / 100.0f, 0.1f, 1.0f)};
++    Draw d = {out, 0, max, clampf(t->set.opacity / 100.0f, 0.1f, 1.0f), t->now};
+     if (!touch_visible(t)) return 0;
+     if (t->editor) { draw_editor(t, &d); return d.n; }
+     if (t->pause == PAUSE_MENU) {   /* the game's own menu shows; the Pause button stays (its △) */
+@@ -3906,7 +4018,7 @@ int touch_shapes(const Touch *t, TouchShape *out, int max)
+         int pressed = 0;
+         for (int i = 0; i < TOUCH_FINGERS; i++)
+             if (t->f[i].used && t->f[i].job == JOB_SKIP && skip_hit(t, t->f[i].x, t->f[i].y)) pressed = 1;
+-        box_button(&d, b.x, b.y, b.hw, b.hh, pressed, d.alpha, t->game.replay ? "MENU" : "SKIP", 3.4f);
++        box_button(&d, b.x, b.y, b.hw, b.hh, pressed, d.alpha, t->game.replay ? "MENU" : "SKIP", 3.4f, -1, c_gold(0));
+         return d.n;
+     }
+     if (t->set.preset == TOUCH_CLASSIC) draw_classic(t, &d);
+diff --git a/port/hle/touch.h b/port/hle/touch.h
+index dec0bab..7e818ae 100644
+--- a/port/hle/touch.h
++++ b/port/hle/touch.h
+@@ -138,7 +138,9 @@ enum {
+     TS_CHEVRON,    /* ‹ (c = pi) or › (c = 0): a size */
+     TS_CHAR,       /* one character of the 8x8 font: a its height, c the character */
+     TS_STRIPES,    /* the editor's no-start strips: a rectangle with stripes (a,b half sizes) */
+-    TS_ICON        /* an action picture (finding 229): a half its size, b -1 mirrored, c the TI_* */
++    TS_ICON,       /* an action picture (finding 229): a half its size, b -1 mirrored, c the TI_* */
++    TS_GAUGE,      /* the instrument face: a radius, b press 0..1, c spin (rad), d flags: 1 no ticks */
++    TS_GLOW        /* soft radial halo: a radius; fill's colour, its alpha the peak at the centre */
+ };
+ /* The action pictures, in port/render/src/present/touch_icons.txt's order (its shader's ids). */
+ enum { TI_PEDAL, TI_FIST, TI_BRAKE, TI_HOP, TI_SLIDE, TI_SPRINT, TI_STAR, TI_HAND, TI_BOOT, TI_WRAP,
+diff --git a/port/render/src/present/touch.rs b/port/render/src/present/touch.rs
+index ecf30ae..6192f13 100644
+--- a/port/render/src/present/touch.rs
++++ b/port/render/src/present/touch.rs
+@@ -202,7 +202,7 @@ impl Objects {
+         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("touch overlay"), layout: &pipe.get_bind_group_layout(0),
+             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&font.create_view(&Default::default())) }] });
+-        let capacity = 256 * ITEM_BYTES;
++        let capacity = 640 * ITEM_BYTES;
+         let instances = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("touch overlay shapes"), size: capacity,
+             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+         let corners = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("touch overlay corners"), size: 8 * CORNERS.len() as u64,
+@@ -236,6 +236,8 @@ fn extent(kind: f32, a: f32, b: f32) -> vec2f {
+     let k = i32(kind);
+     if (k == 2 || k == 10) { return vec2f(a, b); }           // rect, stripes: half sizes
+     if (k == 11) { return vec2f(a, a); }                       // an action picture: a its half size
++    if (k == 12) { return vec2f(a * 1.5, a * 1.5); }           // an instrument face: room for its halo
++    if (k == 13) { return vec2f(a, a); }                       // a soft halo
+     if (k == 9) { return vec2f(a * 0.5, a * 0.5); }           // a character: a high
+     if (k == 3) { return vec2f(b, b); }                        // sector: outer radius
+     if (k == 1) { return vec2f(a + b, a + b); }                // ring
+@@ -388,6 +390,56 @@ fn over(base: vec4f, top: vec4f, cover: f32) -> vec4f {   // top over base, stra
+         let edge = max(a * 0.09, aa * 1.2);   // a dark edge keeps it readable over bright snow
+         out = over(out, vec4f(0., 0., 0., 0.6 * v.line.a), clamp(0.5 - (dist - edge) / aa, 0., 1.));
+         out = over(out, v.line, clamp(0.5 - dist / aa, 0., 1.));
++    } else if (k == 12) {    // instrument face: a radius, b press, c spin, d flags: 1 no ticks
++        let r = a;
++        let press = clamp(b, 0., 1.);
++        let spin = c;
++        let fl = i32(d + 0.5);
++        let q = p / r;
++        let rr = length(q);
++        let ang = atan2(-q.y, q.x);
++        let px = 1.0 / (min(screen.per_mm.x, screen.per_mm.y) * r);   // one pixel in q units
++        let accent = v.line;
++        // halo: the accent's glow about the rim, stronger while pressed
++        out = over(out, vec4f(accent.rgb, accent.a * smoothstep(1.46, 0.97, rr) * (0.10 + 0.32 * press)), 1.0);
++        // dark glass disc with a sheen towards the top left
++        let sheen = clamp(1.0 - length(q - vec2f(-0.34, -0.40)) * 0.95, 0.0, 1.0);
++        let disc = clamp(0.5 - (rr - 1.0) / px, 0.0, 1.0);
++        out = over(out, vec4f(v.fill.rgb + vec3f(0.085, 0.095, 0.105) * sheen, v.fill.a), disc);
++        // a blush of the accent inside while pressed
++        out = over(out, vec4f(accent.rgb, accent.a * 0.34 * press * clamp(1.0 - rr, 0.0, 1.0)), disc);
++        // the outer dark edge (readable on snow), then the accent rim
++        out = over(out, vec4f(0.0, 0.0, 0.0, 0.55), clamp(0.5 - (abs(rr - 1.045) - 0.035) / px, 0.0, 1.0));
++        out = over(out, vec4f(accent.rgb, accent.a * (0.86 + 0.30 * press)),
++                   clamp(0.5 - (abs(rr - 0.962) - 0.026) / px, 0.0, 1.0));
++        // an inner hairline
++        out = over(out, vec4f(accent.rgb, accent.a * (0.18 + 0.34 * press)),
++                   clamp(0.5 - (abs(rr - 0.800) - 0.010) / px, 0.0, 1.0));
++        // three compass arcs turning about the face
++        for (var s = 0; s < 3; s++) {
++            let mid = spin + f32(s) * 2.0943951 + 0.42;
++            let off = abs(atan2(sin(ang - mid), cos(ang - mid)));
++            let arc = max(abs(rr - 0.896) - 0.027, (off - 0.40) * rr);
++            out = over(out, vec4f(accent.rgb, accent.a * (0.52 + 0.45 * press)), clamp(0.5 - arc / px, 0.0, 1.0));
++        }
++        // 24 rim ticks, every sixth longer, turning slower than the arcs
++        if ((fl & 1) == 0) {
++            let step = 0.26179939;
++            let sc = spin * 0.55;
++            let kk = floor((ang - sc) / step + 0.5);
++            let frag = abs((ang - sc) - kk * step) * rr;
++            let long = abs(kk - 6.0 * round(kk / 6.0)) < 0.5;
++            let tick = max(select(0.845, 0.822, long) - rr, rr - 0.866);
++            out = over(out, vec4f(accent.rgb, accent.a * (0.48 + 0.25 * press)),
++                       clamp(0.5 - max(tick, frag - 0.0080) / px, 0.0, 1.0));
++        }
++        // the glass's glint at the top left
++        out = over(out, vec4f(1.0, 1.0, 1.0, 0.065 + 0.05 * press),
++                   clamp(1.0 - length(q - vec2f(-0.36, -0.42)) / 0.36, 0.0, 1.0) * disc);
++    } else if (k == 13) {    // a soft halo: fill's colour, its alpha the peak at the centre
++        let t = clamp(length(p) / a, 0.0, 1.0);
++        let f = 1.0 - t;
++        out = over(out, vec4f(v.fill.rgb, v.fill.a * f * f), 1.0);
+     }
+     if (out.a <= 0.002) { discard; }
+     return out;
+diff --git a/port/tools/build_host64.py b/port/tools/build_host64.py
+index ac307cb..7d302ca 100644
+--- a/port/tools/build_host64.py
++++ b/port/tools/build_host64.py
+@@ -345,8 +345,10 @@ def main():
+     if t.android:
+         import sdl3
+         ndk = sdl3.android_ndk()
+-        tools = ndk / 'toolchains/llvm/prebuilt/windows-x86_64/bin'
+-        cc, ar = tools / 'clang.exe', tools / 'llvm-ar.exe'
++        host_tag = 'windows-x86_64' if os.name == 'nt' else ('darwin-x86_64' if sys.platform == 'darwin' else 'linux-x86_64')
++        exe = '.exe' if os.name == 'nt' else ''
++        tools = ndk / ('toolchains/llvm/prebuilt/' + host_tag) / 'bin'
++        cc, ar = tools / ('clang' + exe), tools / ('llvm-ar' + exe)
+         if not cc.exists():
+             p.error('no NDK clang at %s' % cc)
+     elif t.ios:
+@@ -612,8 +614,9 @@ def main():
+                  '-Wl,-z,max-page-size=16384', '-Wl,-z,noexecstack', '-Wl,-z,relro', '-Wl,-z,now',
+                  '-landroid', *rust_libs, '-lm'], timeout=1800)
+             exe = lib_dir/t.exe
+-            run([tools/'llvm-strip.exe', '--strip-unneeded', '-o', exe, debug])
+-            run([tools/'llvm-strip.exe', '--strip-unneeded', '-o', lib_dir/'libSDL3.so', sdl_lib])
++            strip = tools / ('llvm-strip.exe' if os.name == 'nt' else 'llvm-strip')
++            run([strip, '--strip-unneeded', '-o', exe, debug])
++            run([strip, '--strip-unneeded', '-o', lib_dir/'libSDL3.so', sdl_lib])
+         elif t.mac:
+             # ld64: -dead_strip as --gc-sections; no -rdynamic (exporting every symbol keeps the
+             # module-side code of fps.c alive, which names guest data the host does not have); -S: no
+diff --git a/port/tools/rustgs.py b/port/tools/rustgs.py
+index 35bd22b..59a8102 100644
+--- a/port/tools/rustgs.py
++++ b/port/tools/rustgs.py
+@@ -149,7 +149,7 @@ PROFILES = ('release', 'fixloop')
+ EXPERIMENTAL = ('reflex2', 'dlss', 'dlaa', 'dlss_nr', 'dlss_fg', 'fg_compat', 'nr_compat')
+ FEATURES = ('test-hooks', *EXPERIMENTAL)       # what a caller may add; native / web are rustgs's own
+ REFUSED_FEATURES = ('no-fp-guard',)
+-JOBS = '2'
++JOBS = '16'
+ VERSION = 'rustgs 1'
+ # G1: the native graph's wgpu-native family (plan section 0 D5; finding 085, Pins).
+ PINS = {'naga': '29.0.3', 'wgpu-core': '29.0.3', 'wgpu-hal': '29.0.3', 'wgpu-types': '29.0.3'}
+@@ -245,12 +245,14 @@ def c_tools(triple):
+     if triple == ANDROID:
+         import sdl3
+         try:
+-            bin_dir = sdl3.android_ndk() / 'toolchains' / 'llvm' / 'prebuilt' / 'windows-x86_64' / 'bin'
++            host_tag = 'windows-x86_64' if os.name == 'nt' else ('darwin-x86_64' if sys.platform == 'darwin' else 'linux-x86_64')
++            bin_dir = sdl3.android_ndk() / 'toolchains' / 'llvm' / 'prebuilt' / host_tag / 'bin'
++            exe = '.exe' if os.name == 'nt' else ''
+         except SystemExit as why:
+             refuse(str(why))
+         # -g0: ring's build asks clang for -g3, whose DWARF names the registry, the NDK and the
+         # target dir; cc puts these flags last, so they win
+-        return {'CC_' + var: str(bin_dir / 'clang.exe'), 'AR_' + var: str(bin_dir / 'llvm-ar.exe'),
++        return {'CC_' + var: str(bin_dir / ('clang' + exe)), 'AR_' + var: str(bin_dir / ('llvm-ar' + exe)),
+                 'CFLAGS_' + var: '-g0'}
+     if triple in (LINUX, MAC) and os.name != 'nt':
+         # the machine's own compiler (cc finds it; Apple's through xcrun, with the SDK ring needs),
+-- 
+2.53.0
+
+
+From 2d5b26697d097480914e4a79d288f9e172e59d1e Mon Sep 17 00:00:00 2001
+From: Downhill Port Builder <port@localhost>
+Date: Tue, 22 Dec 2026 07:58:53 -0300
+Subject: [PATCH 2/2] feat(touch): click ripples + icon pop; perf(android):
+ big-core placement with backoff
+
+touch.c: every finger down queues a click ripple (ring + halo + 6 sparks, gold or ice) drawn by touch_shapes even over the game's menus; icons pop on press and release (pop_of); the stick knob pops too. android_perf.c: on two-big-core phones game and vu are pinned to the big cluster, gs/native are left to the system, and a thread moved 3 times is no longer re-pinned (MediaTek FPSGO kept moving the little-cluster pins every few fields). android_main.c: files/dhd-env.txt (DHD_* lines) for development switches on device.
+---
+ port/hle/touch.c         | 89 ++++++++++++++++++++++++++++++++++++----
+ port/host/android_main.c | 19 +++++++++
+ port/host/android_perf.c | 39 +++++++++++++-----
+ 3 files changed, 129 insertions(+), 18 deletions(-)
+
+diff --git a/port/hle/touch.c b/port/hle/touch.c
+index e078f0e..8b4a8e7 100644
+--- a/port/hle/touch.c
++++ b/port/hle/touch.c
+@@ -268,6 +268,12 @@ typedef struct {
+ 
+ typedef struct { uint16_t buttons; int fields; } Step;
+ 
++/* A click ripple: every finger down leaves one at its point, drawn for TAPFX_MS by draw_tapfx
++   (gold on the controls, ice on the stick and the top buttons; over the game's own menus too). */
++#define TAPFX 12
++#define TAPFX_MS 430.0
++typedef struct { float x, y; double at; int ice; } TapFx;
++
+ struct Touch {
+     TouchSettings set;
+     TouchScreen screen;
+@@ -281,6 +287,8 @@ struct Touch {
+     TouchGame game;
+     int have_game;
+     double now;
++    TapFx tapfx[TAPFX];        /* the last clicks' ripples (ring buffer) */
++    int tapfx_at;
+     /* visibility */
+     double hud_seen;           /* wall ms the race HUD was last drawn */
+     int hidden_by_pad, editor, editor_tab, edit_selected;
+@@ -2508,6 +2516,20 @@ static void camera_chord(Touch *t)
+     }
+ }
+ 
++/* The accent of a click at x, y: ice inside the stick or on the camera and Pause, gold elsewhere. */
++static int tap_ice(const Touch *t, float x, float y)
++{
++    if (!touch_visible(t) || t->pause != PAUSE_NONE) return 0;
++    if (t->set.dpad != TOUCH_DPAD_ONLY) {
++        const Ctl *s = &t->ctl[TC_STICK];
++        float range = (float)(t->set.stick_range > 0 ? t->set.stick_range : 12);
++        float rr = fmaxf(range, s->r) + 3.0f, dx = x - s->x, dy = y - s->y;
++        if (s->on && dx * dx + dy * dy <= rr * rr) return 1;
++    }
++    if (hit(t, TC_CAMERA, x, y, AREA_GROW) < 1e8f || hit(t, TC_PAUSE, x, y, AREA_GROW) < 1e8f) return 1;
++    return 0;
++}
++
+ void touch_down(Touch *t, long long id, float x, float y, double now)
+ {
+     t->now = now;
+@@ -2525,6 +2547,7 @@ void touch_down(Touch *t, long long id, float x, float y, double now)
+     f->target = -1;
+     f->started_race = race_ms(t);
+     history_add(f, x, y, now);
++    t->tapfx[t->tapfx_at++ % TAPFX] = (TapFx){x, y, now, tap_ice(t, x, y)};
+     if (t->hidden_by_pad) {   /* the touch that brings the overlay back is never sent */
+         t->hidden_by_pad = 0;
+         f->job = JOB_IGNORED;
+@@ -3411,6 +3434,51 @@ static float motion_step(int slot, int pressed, double now)
+     return clampf(m->press, 0.0f, 1.0f);
+ }
+ 
++/* The picture's click pop, from the same slot's motion clock: on the press it springs up (about
++   +17 % at 60 ms) and settles; on the release it dips (about -10 %) and comes back. 1 when idle. */
++static float pop_of(int slot, double now)
++{
++    if (slot < 0 || slot >= ANIM_SLOTS) return 1.0f;
++    const Motion *m = &g_motion[slot];
++    float s = 1.0f;
++    if (m->down_at > 0) {
++        float u = (float)((now - m->down_at) / 1000.0);
++        if (u >= 0 && u < 0.40f) s += 0.30f * expf(-u * 11.0f) * sinf(u * 30.0f);
++    }
++    if (m->up_at > 0) {
++        float u = (float)((now - m->up_at) / 1000.0);
++        if (u >= 0 && u < 0.40f) s -= 0.18f * expf(-u * 12.0f) * sinf(u * 28.0f);
++    }
++    return s;
++}
++
++/* The click ripples: a ring runs out from every finger's touch point with a soft halo and six
++   little sparks, in the accent (gold, or ice on the stick and the top buttons). They show on the
++   game's own menus too, where the overlay is otherwise away, so every tap answers. */
++static void draw_tapfx(const Touch *t, Draw *d)
++{
++    for (int i = 0; i < TAPFX; i++) {
++        const TapFx *q = &t->tapfx[i];
++        if (q->at <= 0) continue;
++        double el = (d->now - q->at) / TAPFX_MS;
++        if (el < 0 || el >= 1) continue;
++        float u = (float)el, e = ease_out(u), fade = (1.0f - u) * (1.0f - u);
++        float boost = fmaxf(d->alpha * 1.5f, 0.78f);
++        uint32_t c0 = q->ice ? c_ice(0) : c_gold(0), c1 = q->ice ? c_ice(0) : c_gold_hi(0);
++        float r = 2.2f + 13.5f * e;
++        put(d, TS_GLOW, q->x, q->y, r * 1.5f, 0, 0, 0, with_a(c0, 0.30f * fade * boost), 0);
++        put(d, TS_RING, q->x, q->y, r, 0.30f * (1.0f - 0.55f * u), 0, 0, 0, with_a(c1, 0.95f * fade * boost));
++        if (u < 0.62f) {
++            float v = u / 0.62f, rr = 3.0f + 9.5f * ease_out(v);
++            for (int k = 0; k < 6; k++) {
++                float ang = (float)k * PI_F / 3.0f + 0.26f;
++                put(d, TS_DISC, q->x + cosf(ang) * rr, q->y - sinf(ang) * rr, 0.55f - 0.28f * v, 0, 0, 0,
++                    with_a(c1, 0.90f * fade * boost), 0);
++            }
++        }
++    }
++}
++
+ /* The instrument face (TS_GAUGE): dark glass with a sheen, the accent rim, three compass arcs
+    turning about it, 24 rim ticks (every sixth longer) and a blush while pressed -- one procedural
+    shape in the fragment shader. It squashes by the press spring and lets its ripple rings out. The
+@@ -3510,7 +3578,7 @@ static void action_button(const Touch *t, Draw *d, const Ctl *k, int pressed, fl
+     float a = d->alpha * dim;
+     float p = gauge(d, slot, k->x, k->y, k->r, pressed, dim, c_gold(0));
+     float r = k->r * (1.0f - 0.065f * p);
+-    icon(d, k->x, k->y, r * 0.60f, act.icon, act.mirror, c_white(clampf(a * 1.5f, 0.0f, 1.0f)));
++    icon(d, k->x, k->y, r * 0.60f * pop_of(slot, d->now), act.icon, act.mirror, c_white(clampf(a * 1.5f, 0.0f, 1.0f)));
+ }
+ 
+ /* A round control in the style chosen: Symbols draws the pad's symbol (and the word), Actions the
+@@ -3600,7 +3668,7 @@ static void draw_top_buttons(const Touch *t, Draw *d0, int classic)
+         one.alpha *= v;
+         uint32_t w = c_white(clampf(d->alpha * 1.45f, 0.0f, 1.0f));
+         box_button(d, k->x, k->y, k->hw, k->hh, pressed_control(t, c), d->alpha, "", 0, c, c_ice(0));
+-        icon(d, k->x, k->y, fminf(k->hw, k->hh) * 0.62f, c == TC_CAMERA ? TI_CAMERA : TI_PAUSE, 0, w);
++        icon(d, k->x, k->y, fminf(k->hw, k->hh) * 0.62f * pop_of(c, d->now), c == TC_CAMERA ? TI_CAMERA : TI_PAUSE, 0, w);
+         d0->n = one.n;
+     }
+ }
+@@ -3656,7 +3724,7 @@ static void draw_stick(const Touch *t, Draw *d)
+         put(d, TS_SECTOR, cx, cy, ring * 0.72f, ring * 0.755f, ang - 0.5f * mag, ang + 0.5f * mag,
+             with_a(c_gold(0), 0.85f * a), 0);
+     }
+-    if (actions(t)) icon(d, kx, ky, kr * 0.56f, TI_BAR, 0, c_white(clampf(a * 1.45f, 0.0f, 1.0f)));
++    if (actions(t)) icon(d, kx, ky, kr * 0.56f * pop_of(SLOT_STICK, d->now), TI_BAR, 0, c_white(clampf(a * 1.45f, 0.0f, 1.0f)));
+ }
+ 
+ static void draw_trick(const Touch *t, Draw *d)
+@@ -3751,12 +3819,13 @@ static void draw_shoulder(const Touch *t, Draw *d, int c)
+     if (c == TC_R2 && touch_air_picture(t, c)) i0 = TI_LINK;
+     if (c == TC_R1R2 && touch_air_picture(t, c)) i1 = TI_LINK;
+     uint32_t ink = c_white(clampf(a * 1.5f, 0.0f, 1.0f));
++    float pop = pop_of(c, d->now);
+     if (i1) {
+-        float g = fminf(k->hh * 0.46f, k->hw * 0.40f);
++        float g = fminf(k->hh * 0.46f, k->hw * 0.40f) * pop;
+         icon(d, k->x - g * 1.08f, k->y, g, i0, 0, ink);
+         icon(d, k->x + g * 1.08f, k->y, g, i1, 0, ink);
+     } else {
+-        icon(d, k->x, k->y, fminf(k->hh, k->hw) * 0.62f, i0, 0, ink);
++        icon(d, k->x, k->y, fminf(k->hh, k->hw) * 0.62f * pop, i0, 0, ink);
+     }
+ }
+ 
+@@ -4007,10 +4076,14 @@ static void draw_hint(const Touch *t, Draw *d)
+ int touch_shapes(const Touch *t, TouchShape *out, int max)
+ {
+     Draw d = {out, 0, max, clampf(t->set.opacity / 100.0f, 0.1f, 1.0f), t->now};
+-    if (!touch_visible(t)) return 0;
+-    if (t->editor) { draw_editor(t, &d); return d.n; }
++    if (!touch_visible(t)) {
++        draw_tapfx(t, &d);   /* over the game's menus every tap still ripples */
++        return d.n;
++    }
++    if (t->editor) { draw_editor(t, &d); draw_tapfx(t, &d); return d.n; }
+     if (t->pause == PAUSE_MENU) {   /* the game's own menu shows; the Pause button stays (its △) */
+         draw_top_buttons(t, &d, t->set.preset == TOUCH_CLASSIC);
++        draw_tapfx(t, &d);
+         return d.n;
+     }
+     if (flyover_on(t) && t->pause == PAUSE_NONE) {   /* the flight over the track: SKIP (finding 209) */
+@@ -4019,6 +4092,7 @@ int touch_shapes(const Touch *t, TouchShape *out, int max)
+         for (int i = 0; i < TOUCH_FINGERS; i++)
+             if (t->f[i].used && t->f[i].job == JOB_SKIP && skip_hit(t, t->f[i].x, t->f[i].y)) pressed = 1;
+         box_button(&d, b.x, b.y, b.hw, b.hh, pressed, d.alpha, t->game.replay ? "MENU" : "SKIP", 3.4f, -1, c_gold(0));
++        draw_tapfx(t, &d);
+         return d.n;
+     }
+     if (t->set.preset == TOUCH_CLASSIC) draw_classic(t, &d);
+@@ -4032,5 +4106,6 @@ int touch_shapes(const Touch *t, TouchShape *out, int max)
+     if (t->hint) draw_hint(t, &d);
+     if (t->pause == PAUSE_OPEN || t->pause == PAUSE_CONTROLS || t->pause == PAUSE_CONFIRM || t->pause == PAUSE_CODES)
+         draw_panel_rows(t, &d);
++    draw_tapfx(t, &d);
+     return d.n;
+ }
+diff --git a/port/host/android_main.c b/port/host/android_main.c
+index 0a0ccc6..3cb23dd 100644
+--- a/port/host/android_main.c
++++ b/port/host/android_main.c
+@@ -99,6 +99,25 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char **argv)
+     }
+     snprintf(files, sizeof files, "%s/", storage);
+     snprintf(exe, sizeof exe, "%sdhd64", files);
++    /* development: files/dhd-env.txt, lines NAME=VALUE (DHD_* only), become the environment
++       before the settings load (the same switches the desktop takes from its environment) */
++    {
++        void host_putenv_s(const char *name, const char *value);
++        char envpath[1200], line[512];
++        snprintf(envpath, sizeof envpath, "%sdhd-env.txt", files);
++        FILE *f = fopen(envpath, "r");
++        if (f) {
++            while (fgets(line, sizeof line, f)) {
++                char *nl = strpbrk(line, "\r\n");
++                if (nl) *nl = 0;
++                char *eq = strchr(line, '=');
++                if (!eq || strncmp(line, "DHD_", 4)) continue;
++                *eq = 0;
++                host_putenv_s(line, eq + 1);
++            }
++            fclose(f);
++        }
++    }
+     host_console_init();
+     fprintf(stderr, "android: Downhill Revived in %s\n", files);
+     phone_quote_last_exit(files);  /* LastExit.java's dhd-exit.txt (finding 152) */
+diff --git a/port/host/android_perf.c b/port/host/android_perf.c
+index 8bf854a..d1edcb8 100644
+--- a/port/host/android_perf.c
++++ b/port/host/android_perf.c
+@@ -124,10 +124,13 @@ static int cpu_capacities(int capacity[CPU_SETSIZE], cpu_set_t *online)
+     return n;
+ }
+ 
+-/* Without DHD_AFFINITY: with one or two big cores online (faster than the slowest cluster) and at
+-   least two others, the gs and native threads stay off the big ones, so the game and vu threads,
+-   the pipeline's longest, have them to themselves instead of being pushed onto a little core
+-   while gs or native take a turn there (finding 149: the throttled Mi 11i's race start +6 %).
++/* Without DHD_AFFINITY: on a phone with two big cores (faster than its slowest cluster) and at
++   least two others, the game and vu threads, the pipeline's longest, stay on the two big cores
++   (the model: the two big cores hold two of the four hot threads; the other two chain after them).
++   gs and native are left to the system: forcing them on the little cores made MediaTek's FPSGO
++   move them off again every few fields (the moves are logged and re-applied, each a migration
++   in the middle of a frame), so the system's own choice is respected. A phone with one big core
++   keeps the older rule: gs and native on the little ones, game and vu free.
+    With more big cores every thread fits on one, and nothing is placed. Into spec (the
+    DHD_AFFINITY form), "" when nothing is placed; re-read as cores go on and offline. */
+ static void default_placement(char *spec, size_t size)
+@@ -139,14 +142,19 @@ static void default_placement(char *spec, size_t size)
+     int low = 1 << 30, big = 0, little = 0;
+     for (int c = 0; c < CPU_SETSIZE; c++)
+         if (CPU_ISSET(c, &online) && capacity[c] < low) low = capacity[c];
+-    char cores[160] = "";
++    char bigs[160] = "", cores[160] = "";
+     for (int c = 0; c < CPU_SETSIZE; c++) {
+         if (!CPU_ISSET(c, &online)) continue;
+-        if (capacity[c] > low) { big++; continue; }
+-        size_t at = strlen(cores);
+-        snprintf(cores + at, sizeof cores - at, "%s%d", little++ ? "+" : "", c);
++        if (capacity[c] > low) {
++            size_t at = strlen(bigs);
++            snprintf(bigs + at, sizeof bigs - at, "%s%d", big++ ? "+" : "", c);
++        } else {
++            size_t at = strlen(cores);
++            snprintf(cores + at, sizeof cores - at, "%s%d", little++ ? "+" : "", c);
++        }
+     }
+-    if (big >= 1 && big <= 2 && little >= 2) snprintf(spec, size, "gs:%s,native:%s", cores, cores);
++    if (big == 2 && little >= 2) snprintf(spec, size, "game:%s,vu:%s", bigs, bigs);
++    else if (big == 1 && little >= 2) snprintf(spec, size, "gs:%s,native:%s", cores, cores);
+ }
+ 
+ static void place(unsigned field)
+@@ -154,6 +162,7 @@ static void place(unsigned field)
+     static const char *spec;
+     static char automatic[400], last[400];
+     static int read, reported, failures, chosen;
++    static int moves[HOT], stopped[HOT];
+     if (!read) {
+         spec = getenv("DHD_AFFINITY");
+         chosen = spec != NULL;  /* DHD_AFFINITY set (an empty one or "0": no placement at all) */
+@@ -165,13 +174,15 @@ static void place(unsigned field)
+         default_placement(automatic, sizeof automatic);
+         if (strcmp(automatic, last)) {
+             fprintf(stderr, "android: field %u: thread placement %s\n", field, automatic[0] ? automatic : "none (left to the system)");
+-            if (!automatic[0])  /* was placed: back to every core */
++            if (!automatic[0]) {  /* was placed: back to every core */
+                 for (int i = 0; i < HOT; i++) {
+                     cpu_set_t all;
+                     CPU_ZERO(&all);
+                     for (int c = 0; c < CPU_SETSIZE; c++) CPU_SET(c, &all);
+                     if (__atomic_load_n(&threads[i].set, __ATOMIC_ACQUIRE)) sched_setaffinity(threads[i].tid, sizeof all, &all);
+                 }
++            }
++            for (int i = 0; i < HOT; i++) moves[i] = stopped[i] = 0;  /* a new plan starts clean */
+             memcpy(last, automatic, sizeof last);
+         }
+         spec = automatic[0] ? automatic : NULL;
+@@ -179,8 +190,14 @@ static void place(unsigned field)
+     if (!spec) return;
+     for (int i = 0; i < HOT; i++) {
+         cpu_set_t set, now;
+-        if (!__atomic_load_n(&threads[i].set, __ATOMIC_ACQUIRE) || !pin_set(spec, i, &set)) continue;
++        if (stopped[i] || !__atomic_load_n(&threads[i].set, __ATOMIC_ACQUIRE) || !pin_set(spec, i, &set)) continue;
+         int moved = sched_getaffinity(threads[i].tid, sizeof now, &now) == 0 && !CPU_EQUAL(&now, &set);
++        if (moved && ++moves[i] >= 3) {  /* the system wants it elsewhere: stop fighting it */
++            stopped[i] = 1;
++            fprintf(stderr, "android: field %u: %s thread (tid %d) moved %d times; left to the system\n",
++                    field, hot[i], threads[i].tid, moves[i]);
++            continue;
++        }
+         int failed = sched_setaffinity(threads[i].tid, sizeof set, &set) ? errno : 0;
+         if ((!(reported & (1 << i)) && field >= 600) || ((moved || failed) && field >= 600 && failures < 8)) {
+             fprintf(stderr, "android: field %u: %s thread (tid %d) %s%s%s\n", field, hot[i], threads[i].tid,
+-- 
+2.53.0
+
