@@ -1,0 +1,28 @@
+# ---- jogo / dados que NÃO entram no repositório ----
+# ISOs (USA/BRA), ELFs da Sony e arquivos .7z (copyright; ~7 GB)
+origem/
+*.iso
+*.7z
+*.7z.*
+
+# ---- scratch e builds ----
+.tmp/
+build/
+*.log
+*.bak
+*.orig
+*.rej
+
+# ---- Android / Gradle ----
+.gradle/
+local.properties
+*.iml
+.idea/
+
+# ---- Python ----
+__pycache__/
+*.pyc
+
+# ---- sistema ----
+.DS_Store
+Thumbs.db

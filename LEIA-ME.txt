@@ -1,0 +1,13 @@
+DOWNHILL DOMINATION — Android nativo (SUMMIT)
+============================================
+
+APK pronto:  apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk
+Instalar:    leia docs/INSTALAR.md (ou o README.md)
+
+O APK não traz o jogo: no primeiro uso ele pede a SUA ISO
+"Downhill Domination (USA)" (SCUS-97177, SHA-1 4e25a222ad8a475b5d26c2e928e90b5f2b7075eb).
+
+Port nativo (Vulkan + SDL3) sobre o Downhill Revived 0.9.0 — sem emulador.
+HUD SUMMIT 100% desenhado e animado a cada toque; otimizado para 60 fps.
+
+Licença: GPL-3.0 (herdada do Downhill Revived). Ver LICENSE.
