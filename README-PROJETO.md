@@ -22,9 +22,10 @@ PS2 → wasm → C nativo + renderizador Rust/wgpu). **Sem emulador**: é um APK
     e ao soltar; acento gelo no stick/câmera/pausa; ouro nos demais.
 - **Otimização Android**: posicionamento de threads `game`/`vu` nos dois núcleos grandes (A76)
   com `gs`/`native` deixados para o sistema e *backoff* após 3 migrações (o FPSGO da MediaTek
-  movia os threads fixados nos núcleos pequenos a cada poucos campos); build com PGO e ajustes
-  de efeitos/resolução medidos no aparelho — números antes/depois em
-  [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
+  movia os threads fixados nos núcleos pequenos a cada poucos campos); build **PGO** com perfil
+  gravado no próprio g47. Bench padrão: **51,8 → 56,9 (placement) → 59,4 campos/s (PGO,
+  +14,7 %)**; CPU `game` 16,8 → **10,4 ms/campo**; frames > 20 ms na janela pesada 14,5 % →
+  **0,1 %** — números em [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 - **APK pronto**: `apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk` (arm64-v8a, debug-assinado como
   o upstream → instala por cima mantendo ISO/dados). Hash no `.sha256` ao lado.
 - **Repositório** com documentação, banner, GIF, capturas, patch do código e scripts de build.

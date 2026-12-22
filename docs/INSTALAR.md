@@ -16,7 +16,7 @@ Testado no **moto g47 5G** (MediaTek Dimensity 6100+, Mali-G57 MC2, Android 16, 
 ## 1. Baixar
 
 - APK: [`apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk`](../apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk)
-  (~35,8 MB, **debug-assinado** com a chave de debug padrão — o mesmo esquema do upstream; serve
+  (~36,6 MB, **debug-assinado** com a chave de debug padrão — o mesmo esquema do upstream; serve
   para instalar por cima de versões de desenvolvimento sem apagar a ISO importada).
 - Hash: [`apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk.sha256`](../apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk.sha256).
   No PC: `sha256sum -c Downhill-Revived-0.9.0-SUMMIT-debug.apk.sha256` deve imprimir `OK`.

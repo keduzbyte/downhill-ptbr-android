@@ -90,8 +90,6 @@ seja o "Button Style" salvo, o HUD é sempre o de figuras de ação.
 - `port/hle/touch.h` — `TS_GAUGE`, `TS_GLOW`, `TOUCH_SHAPES=512`.
 - `port/render/src/present/touch.rs` — shader WGSL: `k==12` instrumento, `k==13` halo; capacidade 640.
 - `port/host/android_perf.c` — posicionamento de threads (equilíbrio big/LITTLE; ver PERFORMANCE.md).
-- `port/host/android_main.c` — gancho de desenvolvimento `files/dhd-env.txt` (linhas `DHD_*`,
-  permite os mesmos switches do desktop no aparelho).
 - `port/tools/build_host64.py`, `port/tools/rustgs.py`, `port/android/build_apk.py` — build Linux.
 - `port/render/src/present/touch_icons.txt` / `.wgsl` e `port/tools/touch_icons.py` — já existiam no
   upstream (finding 229); nenhum ícone novo foi necessário.

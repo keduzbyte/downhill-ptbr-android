@@ -77,7 +77,6 @@ present pass do renderizador (junto do blit da imagem do jogo)
 | `port/hle/touch.c` / `touch.h` | HUD SUMMIT: paleta, instrumentos, ícones sempre, animações de clique, editor/pausa no tema |
 | `port/render/src/present/touch.rs` | `TS_GAUGE` e `TS_GLOW` no shader; capacidade 640 shapes |
 | `port/host/android_perf.c` | threads `game`/`vu` nos dois núcleos grandes; `gs`/`native` com o sistema; backoff após 3 migrações |
-| `port/host/android_main.c` | `files/dhd-env.txt` (dev: `DHD_*` do desktop no aparelho); perfil PGO |
 | `port/tools/build_host64.py`, `rustgs.py`, `port/android/build_apk.py` | build no Linux (clang/lld 23, `-j16`, gradlew +x, NDK linux-x86_64) |
 
 O patch combinado está em [`source/patches/`](../source/) com instruções em

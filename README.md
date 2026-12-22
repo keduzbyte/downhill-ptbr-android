@@ -14,7 +14,7 @@
 </p>
 
 > ### ⬇️ Baixar agora
-> **[`apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk`](apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk)** · 35,8 MB · arm64 · Android 10+
+> **[`apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk`](apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk)** · 36,6 MB · arm64 · Android 10+
 > ou na **[Release v0.9.0-summit](../../releases/tag/v0.9.0-summit)**
 > · SHA-256 em [`apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk.sha256`](apk/Downhill-Revived-0.9.0-SUMMIT-debug.apk.sha256)
 
@@ -100,25 +100,34 @@ Recortes em tamanho real das peças do HUD:
 ## ⚡ Desempenho
 
 Aparelho: **moto g47 5G** (MediaTek Dimensity 6100+, 2× Cortex-A76 + 6× Cortex-A55,
-Mali-G57 MC2, Android 16, 2400×1080). Medição pelas linhas `perf:` do próprio jogo
-(método e tabelas completas em [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)).
+Mali-G57 MC2, Android 16, 2400×1080). Medição pelo **bench padrão do projeto** (mesmo roteiro
+de menus/pista/quadros em todas as builds; método e tabelas completas em
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)).
 
-| | Linha de base | Otimizado |
-|---|---|---|
-| fps (60 pedidos) | 59,1 | *(ver PERFORMANCE.md)* |
-| low1% (pior 1 %) | 45,8 fps | |
-| frames > 20 ms | 1,45 % | |
-| GPU ms/frame | 14,6 | |
-| thread `game` ms/campo | 13,3 | |
+| Bench (1000 campos, pedido 60) | Antes | Placement novo | **+ PGO** |
+|---|---:|---:|---:|
+| **campos/s** | 51,83 | 56,87 (+9,7 %) | **59,45 (+14,7 %)** |
+| p99 ms | 29,02 | 26,27 | **20,76** |
+| pior frame ms | 91,61 | 69,02 | **63,55** |
+| CPU `game` ms/campo | 16,78 | 15,07 | **10,37** |
+| CPU `vu` / `gs` ms/campo | 12,02 / 7,98 | 10,79 / 6,47 | **5,07 / 3,65** |
+| janela final 30 s: fps / low1% | 54,4 / 34,7 | 57,9 / 38,2 | **59,9 / 53,5** |
+| janela final: frames > 20 ms | 14,5 % | 3,8 % | **0,1 %** |
 
-O que mudou está descrito em [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md):
-escalonamento big.LITTLE (`game`/`vu` nos A76, `gs`/`native` livres, backoff contra o FPSGO),
-build PGO e os ajustes de imagem de melhor custo-benefício.
+*Rodadas em sequência com o aparelho frio (térmica 0); com o celular quente o PGO repetiu 53,6
+campos/s (throttle térmico) — detalhes e tentativas extras em `docs/PERFORMANCE.md`.*
+
+O que mudou:
+
+- **Fim do cabo de guerra com o FPSGO** (`port/host/android_perf.c`): nos 2 núcleos grandes o
+  port fixa `game`/`vu` e deixa `gs`/`native` com o sistema; se o sistema mover um thread
+  fixado 3 vezes, o port para de re-fixá-lo (antes reaplicava a cada 10 campos, causando
+  migrações no meio do frame).
+- **Build PGO**: perfil coletado no próprio g47 com o bench (`--pgo-generate` →
+  `llvm-profdata` → `--pgo-use`), derrubando a CPU por campo em ~30–50 %.
 
 Quer mexer você mesmo? **OPTIONS → REVIVED SETTINGS → Graphics**: Performance Mode (desliga
 sombras/brilho do sol, lens flare e partículas), Resolution 1.25x–8x, Native VU, FPS e V-Sync.
-
----
 
 ## 🎮 Controles (resumo)
 
